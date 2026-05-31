@@ -1,12 +1,18 @@
 // Vibecoded with Claude Code — https://claude.ai/code
 #include <Arduino.h>
 #include <LovyanGFX.hpp>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
 #include "LGFX_Hosyond_3_5.h"
+#include "secrets.h"
 
 #define RGB_LED_PIN 48
 #define RGB_LED_MAX 25
 
-static LGFX_Hosyond lcd;
+static LGFX_Hosyond        lcd;
+static lgfx::LGFX_Sprite   timeSprite(&lcd);  // redrawn every second
 
 // ── Station data ───────────────────────────────────────────────────────────
 struct Station {
@@ -34,17 +40,38 @@ const Station stations[] = {
     { "1.FM Classic Rock",    "ROCK",      "http://strm112.1.fm/crock_mobile_mp3",                      192 },
 };
 
-const int  STATION_COUNT = sizeof(stations) / sizeof(stations[0]);
-const char* genres[]     = { "BIG BAND", "JAZZ", "CLASSICAL", "ROCK" };
-const int   GENRE_COUNT  = 4;
+const int   STATION_COUNT = sizeof(stations) / sizeof(stations[0]);
+const char* genres[]      = { "BIG BAND", "JAZZ", "CLASSICAL", "ROCK" };
+const int   GENRE_COUNT   = 4;
 
 // ── App state ──────────────────────────────────────────────────────────────
-enum Screen { SCREEN_NOWPLAYING, SCREEN_STATIONS };
-static Screen      currentScreen  = SCREEN_NOWPLAYING;
-static int         currentStation = 0;
-static int         currentGenre   = 0;
-static const char* songTitle      = "---";
-static const char* songArtist     = "---";
+enum Screen   { SCREEN_NOWPLAYING, SCREEN_STATIONS };
+enum AppState { APP_RUNNING, APP_SCREENSAVER };
+
+static Screen    currentScreen  = SCREEN_NOWPLAYING;
+static int       currentStation = 0;
+static int       currentGenre   = 0;
+static AppState  appState       = APP_RUNNING;
+
+static const char* songTitle   = "---";
+static const char* songArtist  = "---";
+
+static uint32_t lastActivityMs = 0;
+static const uint32_t SCREENSAVER_TIMEOUT_MS = 120000;
+static const uint32_t WEATHER_INTERVAL_MS    = 1800000;
+
+// ── Weather data ───────────────────────────────────────────────────────────
+struct WeatherData { int temp; char description[32]; bool valid; };
+static WeatherData weather       = { 0, "NO DATA", false };
+static uint32_t    lastWeatherMs = 0;
+static int         lastDrawnSec  = -1;
+static int         lastDrawnDay  = -1;
+
+// Sprite — full width so large Font7 never clips
+static const int SPR_W = 480;
+static const int SPR_H = 115;
+static const int SPR_X = 0;
+static const int SPR_Y = 128 - SPR_H / 2;  // 70
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 static void setRgbLed(uint8_t r, uint8_t g, uint8_t b) {
@@ -54,35 +81,39 @@ static void setRgbLed(uint8_t r, uint8_t g, uint8_t b) {
     neopixelWrite(RGB_LED_PIN, r, g, b);
 }
 
-static void drawGlow(int x, int y, const char* text,
+// ── drawGlow — works on lcd or a sprite ───────────────────────────────────
+static void drawGlow(lgfx::LovyanGFX& dst, int x, int y, const char* text,
                      const lgfx::IFont* font, float size = 1.0f) {
-    lcd.setFont(font);
-    lcd.setTextSize(size);
-    lcd.setTextDatum(lgfx::MC_DATUM);
+    dst.setFont(font);
+    dst.setTextSize(size);
+    dst.setTextDatum(lgfx::MC_DATUM);
 
-    lcd.setTextColor(lcd.color888(0, 52, 65));
+    dst.setTextColor(dst.color888(0, 52, 65));
     for (int dx = -3; dx <= 3; dx += 3)
         for (int dy = -3; dy <= 3; dy += 3) {
             if (!dx && !dy) continue;
-            lcd.drawString(text, x + dx, y + dy);
+            dst.drawString(text, x + dx, y + dy);
         }
-
-    lcd.setTextColor(lcd.color888(0, 84, 105));
+    dst.setTextColor(dst.color888(0, 84, 105));
     for (int dx = -2; dx <= 2; dx += 2)
         for (int dy = -2; dy <= 2; dy += 2) {
             if (!dx && !dy) continue;
-            lcd.drawString(text, x + dx, y + dy);
+            dst.drawString(text, x + dx, y + dy);
         }
-
-    lcd.setTextColor(lcd.color888(0, 132, 165));
+    dst.setTextColor(dst.color888(0, 132, 165));
     for (int dx = -1; dx <= 1; dx++)
         for (int dy = -1; dy <= 1; dy++) {
             if (!dx && !dy) continue;
-            lcd.drawString(text, x + dx, y + dy);
+            dst.drawString(text, x + dx, y + dy);
         }
+    dst.setTextColor(dst.color888(120, 235, 255));
+    dst.drawString(text, x, y);
+}
 
-    lcd.setTextColor(lcd.color888(120, 235, 255));
-    lcd.drawString(text, x, y);
+// Convenience wrapper for lcd
+static void drawGlow(int x, int y, const char* text,
+                     const lgfx::IFont* font, float size = 1.0f) {
+    drawGlow(lcd, x, y, text, font, size);
 }
 
 static void glowLine(int y) {
@@ -91,78 +122,84 @@ static void glowLine(int y) {
     lcd.drawFastHLine(20, y + 1, 440, lcd.color888(0, 32, 40));
 }
 
-// Returns the genre index for a given station
 static int genreIndexOf(int stationIdx) {
     for (int g = 0; g < GENRE_COUNT; g++)
         if (strcmp(stations[stationIdx].genre, genres[g]) == 0) return g;
     return 0;
 }
 
-// Step to next (+1) or previous (-1) station within the current genre
-static void stepStation(int dir) {
-    const char* genre = stations[currentStation].genre;
-    int indices[STATION_COUNT], count = 0;
-    for (int i = 0; i < STATION_COUNT; i++)
-        if (strcmp(stations[i].genre, genre) == 0) indices[count++] = i;
-    for (int j = 0; j < count; j++) {
-        if (indices[j] == currentStation) {
-            int next = j + dir;
-            if (next >= 0 && next < count) {
-                currentStation = indices[next];
-                Serial.printf("Station: %s  %s\n",
-                              stations[currentStation].name,
-                              stations[currentStation].url);
-            }
-            return;
+// ── WiFi + NTP ─────────────────────────────────────────────────────────────
+static void setupWiFi() {
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.print("WiFi");
+    uint32_t start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+        delay(250); Serial.print(".");
+    }
+    if (WiFi.status() != WL_CONNECTED) { Serial.println(" failed"); return; }
+
+    Serial.printf(" %s\n", WiFi.localIP().toString().c_str());
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    setenv("TZ", "PST8PDT,M3.2.0,M11.1.0", 1);
+    tzset();
+    struct tm t;
+    for (int i = 0; i < 10 && !getLocalTime(&t); i++) delay(500);
+}
+
+// ── Weather fetch ──────────────────────────────────────────────────────────
+static void fetchWeather() {
+    if (WiFi.status() != WL_CONNECTED) return;
+    HTTPClient http;
+    http.begin("http://api.openweathermap.org/data/2.5/weather"
+               "?zip=" OWM_ZIP "&units=" OWM_UNITS "&appid=" OWM_API_KEY);
+    if (http.GET() == HTTP_CODE_OK) {
+        JsonDocument doc;
+        if (!deserializeJson(doc, http.getStream())) {
+            weather.temp = (int)roundf((float)doc["main"]["temp"]);
+            const char* desc = doc["weather"][0]["description"] | "unknown";
+            size_t i = 0;
+            for (; desc[i] && i < sizeof(weather.description) - 1; i++)
+                weather.description[i] = toupper(desc[i]);
+            weather.description[i] = '\0';
+            weather.valid = true;
+            Serial.printf("Weather: %d F  %s\n", weather.temp, weather.description);
         }
     }
+    http.end();
+    lastWeatherMs = millis();
 }
 
 // ── Now Playing screen ─────────────────────────────────────────────────────
 static void drawNowPlaying() {
     lcd.fillScreen(TFT_BLACK);
-
     const Station& s        = stations[currentStation];
     int            genreIdx = genreIndexOf(currentStation);
 
-    // Current genre label — small, dim, top center
     lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
     lcd.setTextSize(1);
     lcd.setTextDatum(lgfx::MC_DATUM);
     lcd.setTextColor(lcd.color888(0, 80, 100));
     lcd.drawString(s.genre, 240, 22);
-
     glowLine(44);
 
-    // Station name — large, centered, glowing
-    drawGlow(240, 138, s.name, &lgfx::fonts::FreeSansBold18pt7b);
-
-    // Hints + bitrate on one line below station name
-    lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
-    lcd.setTextSize(1);
-
     if (genreIdx > 0) {
-        char buf[24];
-        snprintf(buf, sizeof(buf), "< %s", genres[genreIdx - 1]);
+        char buf[24]; snprintf(buf, sizeof(buf), "< %s", genres[genreIdx - 1]);
         lcd.setTextDatum(lgfx::ML_DATUM);
         lcd.setTextColor(lcd.color888(0, 140, 175));
         lcd.drawString(buf, 8, 178);
     }
-
-    char bitStr[16];
-    snprintf(bitStr, sizeof(bitStr), "%d kbps", s.bitrate);
+    char bitStr[16]; snprintf(bitStr, sizeof(bitStr), "%d kbps", s.bitrate);
     lcd.setTextDatum(lgfx::MC_DATUM);
     lcd.setTextColor(lcd.color888(0, 65, 80));
     lcd.drawString(bitStr, 240, 178);
-
     if (genreIdx < GENRE_COUNT - 1) {
-        char buf[24];
-        snprintf(buf, sizeof(buf), "%s >", genres[genreIdx + 1]);
+        char buf[24]; snprintf(buf, sizeof(buf), "%s >", genres[genreIdx + 1]);
         lcd.setTextDatum(lgfx::MR_DATUM);
         lcd.setTextColor(lcd.color888(0, 140, 175));
         lcd.drawString(buf, 472, 178);
     }
 
+    drawGlow(240, 138, s.name, &lgfx::fonts::FreeSansBold18pt7b);
     glowLine(205);
 
     drawGlow(240, 248, songTitle,  &lgfx::fonts::FreeSans12pt7b);
@@ -179,87 +216,120 @@ static void drawNowPlaying() {
 static const int TAB_H = 50;
 static const int ROW_H = 54;
 
-// Carousel tab: active genre centered + bright, adjacent genres dim on edges
 static void drawGenreTabs() {
     lcd.fillRect(0, 0, 480, TAB_H, TFT_BLACK);
-
-    // Active genre — centered, bold, bright
     lcd.setFont(&lgfx::fonts::FreeSansBold12pt7b);
     lcd.setTextSize(1);
     lcd.setTextDatum(lgfx::MC_DATUM);
     lcd.setTextColor(lcd.color888(120, 235, 255));
     lcd.drawString(genres[currentGenre], 240, TAB_H / 2);
-
-    // Glow underline for active
     lcd.drawFastHLine(120, TAB_H - 3, 240, lcd.color888(0, 32, 40));
     lcd.drawFastHLine(120, TAB_H - 2, 240, lcd.color888(0, 112, 140));
     lcd.drawFastHLine(120, TAB_H - 1, 240, lcd.color888(0, 32, 40));
-
-    // Previous genre hint — dim, left edge
     if (currentGenre > 0) {
-        char buf[24];
-        snprintf(buf, sizeof(buf), "< %s", genres[currentGenre - 1]);
-        lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
-        lcd.setTextSize(1);
-        lcd.setTextDatum(lgfx::ML_DATUM);
-        lcd.setTextColor(lcd.color888(0, 65, 80));
+        char buf[24]; snprintf(buf, sizeof(buf), "< %s", genres[currentGenre - 1]);
+        lcd.setFont(&lgfx::fonts::FreeSans9pt7b); lcd.setTextSize(1);
+        lcd.setTextDatum(lgfx::ML_DATUM); lcd.setTextColor(lcd.color888(0, 65, 80));
         lcd.drawString(buf, 8, TAB_H / 2);
     }
-
-    // Next genre hint — dim, right edge
     if (currentGenre < GENRE_COUNT - 1) {
-        char buf[24];
-        snprintf(buf, sizeof(buf), "%s >", genres[currentGenre + 1]);
-        lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
-        lcd.setTextSize(1);
-        lcd.setTextDatum(lgfx::MR_DATUM);
-        lcd.setTextColor(lcd.color888(0, 65, 80));
+        char buf[24]; snprintf(buf, sizeof(buf), "%s >", genres[currentGenre + 1]);
+        lcd.setFont(&lgfx::fonts::FreeSans9pt7b); lcd.setTextSize(1);
+        lcd.setTextDatum(lgfx::MR_DATUM); lcd.setTextColor(lcd.color888(0, 65, 80));
         lcd.drawString(buf, 472, TAB_H / 2);
     }
-
     lcd.drawFastHLine(0, TAB_H, 480, lcd.color888(0, 50, 62));
 }
 
 static void drawStationList() {
     lcd.fillScreen(TFT_BLACK);
     drawGenreTabs();
-
     int row = 0;
     for (int i = 0; i < STATION_COUNT; i++) {
         if (strcmp(stations[i].genre, genres[currentGenre]) != 0) continue;
-
-        int  y        = TAB_H + row * ROW_H;
+        int  y = TAB_H + row * ROW_H;
         bool selected = (i == currentStation);
-
-        if (selected)
-            lcd.fillRect(0, y, 480, ROW_H - 1, lcd.color888(0, 12, 16));
-
-        lcd.setFont(&lgfx::fonts::FreeSans12pt7b);
-        lcd.setTextSize(1);
+        if (selected) lcd.fillRect(0, y, 480, ROW_H - 1, lcd.color888(0, 12, 16));
+        lcd.setFont(&lgfx::fonts::FreeSans12pt7b); lcd.setTextSize(1);
         lcd.setTextDatum(lgfx::ML_DATUM);
-        lcd.setTextColor(selected ? lcd.color888(120, 235, 255)
-                                  : lcd.color888(0, 132, 165));
+        lcd.setTextColor(selected ? lcd.color888(120, 235, 255) : lcd.color888(0, 132, 165));
         lcd.drawString(stations[i].name, 16, y + ROW_H / 2);
-
-        char badge[8];
-        snprintf(badge, sizeof(badge), "%d", stations[i].bitrate);
-        lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
-        lcd.setTextDatum(lgfx::MR_DATUM);
-        lcd.setTextColor(selected ? lcd.color888(0, 132, 165)
-                                  : lcd.color888(0, 52, 65));
+        char badge[8]; snprintf(badge, sizeof(badge), "%d", stations[i].bitrate);
+        lcd.setFont(&lgfx::fonts::FreeSans9pt7b); lcd.setTextDatum(lgfx::MR_DATUM);
+        lcd.setTextColor(selected ? lcd.color888(0, 132, 165) : lcd.color888(0, 52, 65));
         lcd.drawString(badge, 464, y + ROW_H / 2);
-
         lcd.drawFastHLine(0, y + ROW_H - 1, 480, lcd.color888(0, 22, 28));
         row++;
     }
 }
 
+// ── Screensaver ────────────────────────────────────────────────────────────
+static const char* dayNames[]   = {
+    "SUNDAY","MONDAY","TUESDAY","WEDNESDAY","THURSDAY","FRIDAY","SATURDAY"
+};
+static const char* monthNames[] = {
+    "JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"
+};
+
+// Redraws everything except the time area (which is handled by the sprite)
+static void drawScreensaverStatic(const struct tm& t) {
+    lcd.fillScreen(TFT_BLACK);
+
+    lcd.setFont(&lgfx::fonts::FreeSansBold12pt7b);
+    lcd.setTextSize(1); lcd.setTextDatum(lgfx::MC_DATUM);
+    lcd.setTextColor(lcd.color888(0, 100, 125));
+    lcd.drawString(dayNames[t.tm_wday], 240, 28);
+
+    glowLine(50);
+    // Time area left blank — sprite will cover SPR_X..SPR_X+SPR_W, SPR_Y..SPR_Y+SPR_H
+
+    char dateStr[24];
+    snprintf(dateStr, sizeof(dateStr), "%s  %d,  %d",
+             monthNames[t.tm_mon], t.tm_mday, t.tm_year + 1900);
+    lcd.setFont(&lgfx::fonts::FreeSans12pt7b);
+    lcd.setTextSize(1); lcd.setTextDatum(lgfx::MC_DATUM);
+    lcd.setTextColor(lcd.color888(0, 132, 165));
+    lcd.drawString(dateStr, 240, 210);
+
+    glowLine(232);
+
+    char weatherStr[48];
+    if (weather.valid)
+        snprintf(weatherStr, sizeof(weatherStr), "%d F   %s", weather.temp, weather.description);
+    else
+        strcpy(weatherStr, "WEATHER UNAVAILABLE");
+    lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
+    lcd.setTextSize(1); lcd.setTextDatum(lgfx::MC_DATUM);
+    lcd.setTextColor(lcd.color888(0, 100, 125));
+    lcd.drawString(weatherStr, 240, 258);
+
+    lcd.setTextColor(lcd.color888(0, 55, 68));
+    lcd.drawString(stations[currentStation].name, 240, 292);
+}
+
+// Redraws only the time sprite — no full-screen clear
+static void drawTimeSprite(const struct tm& t) {
+    timeSprite.fillSprite(TFT_BLACK);
+    char timeStr[12];
+    snprintf(timeStr, sizeof(timeStr), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+    drawGlow(timeSprite, SPR_W / 2 - 18, SPR_H / 2, timeStr, &lgfx::fonts::Font7, 2.0f);
+    timeSprite.pushSprite(SPR_X, SPR_Y);
+}
+
+static void enterScreensaver() {
+    appState = APP_SCREENSAVER;
+    struct tm t;
+    if (!getLocalTime(&t)) return;
+    drawScreensaverStatic(t);
+    drawTimeSprite(t);
+    lastDrawnSec = t.tm_sec;
+    lastDrawnDay = t.tm_yday;
+}
+
 // ── Touch / swipe handling ─────────────────────────────────────────────────
 static bool     touching     = false;
-static int      touchStartX  = 0;
-static int      touchStartY  = 0;
-static int      touchLastX   = 0;
-static int      touchLastY   = 0;
+static int      touchStartX  = 0, touchStartY  = 0;
+static int      touchLastX   = 0, touchLastY   = 0;
 static uint32_t touchStartMs = 0;
 
 static void handleTouch() {
@@ -268,22 +338,26 @@ static void handleTouch() {
 
     if (hasTouch) {
         if (!touching) {
-            touching     = true;
-            touchStartX  = tp.x;
-            touchStartY  = tp.y;
+            touching = true;
+            touchStartX = tp.x; touchStartY = tp.y;
             touchStartMs = millis();
+            lastActivityMs = millis();
+
+            if (appState == APP_SCREENSAVER) {
+                appState = APP_RUNNING;
+                if (currentScreen == SCREEN_NOWPLAYING) drawNowPlaying();
+                else drawStationList();
+                return;
+            }
         }
-        touchLastX = tp.x;
-        touchLastY = tp.y;
+        touchLastX = tp.x; touchLastY = tp.y;
         return;
     }
 
     if (!hasTouch && touching) {
         touching = false;
-        int  dx      = touchLastX - touchStartX;
-        int  dy      = touchLastY - touchStartY;
-        int  elapsed = millis() - touchStartMs;
-
+        int dx = touchLastX - touchStartX, dy = touchLastY - touchStartY;
+        int elapsed = millis() - touchStartMs;
         bool isHSwipe = abs(dx) > 60 && abs(dy) < 50;
         bool isTap    = abs(dx) < 20 && abs(dy) < 20 && elapsed < 500;
 
@@ -293,44 +367,31 @@ static void handleTouch() {
                 currentScreen = SCREEN_STATIONS;
                 drawStationList();
             } else if (isHSwipe) {
-                // Swipe left/right changes genre, landing on first station
                 int newGenre = genreIndexOf(currentStation) + (dx < 0 ? 1 : -1);
                 if (newGenre >= 0 && newGenre < GENRE_COUNT) {
                     currentGenre = newGenre;
-                    for (int i = 0; i < STATION_COUNT; i++) {
-                        if (strcmp(stations[i].genre, genres[newGenre]) == 0) {
-                            currentStation = i;
-                            break;
-                        }
-                    }
+                    for (int i = 0; i < STATION_COUNT; i++)
+                        if (strcmp(stations[i].genre, genres[newGenre]) == 0)
+                            { currentStation = i; break; }
                     drawNowPlaying();
                 }
             }
-
-        } else {  // SCREEN_STATIONS
+        } else {
             if (isHSwipe) {
                 int newGenre = currentGenre + (dx < 0 ? 1 : -1);
-                if (newGenre >= 0 && newGenre < GENRE_COUNT) {
-                    currentGenre = newGenre;
-                    drawStationList();
-                }
+                if (newGenre >= 0 && newGenre < GENRE_COUNT)
+                    { currentGenre = newGenre; drawStationList(); }
             } else if (isTap) {
                 if (touchStartY < TAB_H) {
-                    // Tap on tab area — treat as genre select by position
                     int g = touchStartX / (480 / GENRE_COUNT);
-                    if (g >= 0 && g < GENRE_COUNT && g != currentGenre) {
-                        currentGenre = g;
-                        drawStationList();
-                    }
+                    if (g >= 0 && g < GENRE_COUNT && g != currentGenre)
+                        { currentGenre = g; drawStationList(); }
                 } else {
-                    // Tap on station row
-                    int row = (touchStartY - TAB_H) / ROW_H;
-                    int cnt = 0;
+                    int row = (touchStartY - TAB_H) / ROW_H, cnt = 0;
                     for (int i = 0; i < STATION_COUNT; i++) {
                         if (strcmp(stations[i].genre, genres[currentGenre]) != 0) continue;
                         if (cnt == row) {
-                            currentStation = i;
-                            currentScreen  = SCREEN_NOWPLAYING;
+                            currentStation = i; currentScreen = SCREEN_NOWPLAYING;
                             drawNowPlaying();
                             Serial.printf("Station: %s\n  %s\n",
                                           stations[i].name, stations[i].url);
@@ -353,11 +414,47 @@ void setup() {
     lcd.setRotation(1);
     lcd.setBrightness(255);
 
+    timeSprite.createSprite(SPR_W, SPR_H);
+
     drawNowPlaying();
+    lastActivityMs = millis();
+
+    setupWiFi();
+    if (WiFi.status() == WL_CONNECTED) fetchWeather();
 
     setRgbLed(0, 200, 255);
 }
 
 void loop() {
     handleTouch();
+
+    if (appState == APP_RUNNING &&
+        millis() - lastActivityMs > SCREENSAVER_TIMEOUT_MS) {
+        enterScreensaver();
+        return;
+    }
+
+    if (appState == APP_SCREENSAVER) {
+        struct tm t;
+        if (getLocalTime(&t) && t.tm_sec != lastDrawnSec) {
+            drawTimeSprite(t);
+            lastDrawnSec = t.tm_sec;
+            // Redraw static layer at midnight
+            if (t.tm_yday != lastDrawnDay) {
+                drawScreensaverStatic(t);
+                lastDrawnDay = t.tm_yday;
+            }
+        }
+    }
+
+    if (millis() - lastWeatherMs > WEATHER_INTERVAL_MS) {
+        fetchWeather();
+        if (appState == APP_SCREENSAVER) {
+            struct tm t;
+            if (getLocalTime(&t)) {
+                drawScreensaverStatic(t);
+                drawTimeSprite(t);
+            }
+        }
+    }
 }
