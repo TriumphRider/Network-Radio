@@ -7,12 +7,19 @@
 #include <time.h>
 #include "LGFX_Hosyond_3_5.h"
 #include "secrets.h"
+#include <Audio.h>
 
-#define RGB_LED_PIN 48
-#define RGB_LED_MAX 25
+#define RGB_LED_PIN  48
+#define RGB_LED_MAX  25
+#define VOL_UP_PIN    5
+#define VOL_DOWN_PIN  4
+#define I2S_BCLK      6
+#define I2S_LRC       7
+#define I2S_DOUT     14
 
 static LGFX_Hosyond        lcd;
 static lgfx::LGFX_Sprite   timeSprite(&lcd);  // redrawn every second
+static Audio               audio;
 
 // ── Station data ───────────────────────────────────────────────────────────
 struct Station {
@@ -53,8 +60,8 @@ static int       currentStation = 0;
 static int       currentGenre   = 0;
 static AppState  appState       = APP_RUNNING;
 
-static const char* songTitle   = "---";
-static const char* songArtist  = "---";
+static char songTitle[64]  = "---";
+static char songArtist[64] = "---";
 
 static uint32_t lastActivityMs = 0;
 static const uint32_t SCREENSAVER_TIMEOUT_MS = 120000;
@@ -66,6 +73,17 @@ static WeatherData weather       = { 0, "NO DATA", false };
 static uint32_t    lastWeatherMs = 0;
 static int         lastDrawnSec  = -1;
 static int         lastDrawnDay  = -1;
+
+// ── Volume state ───────────────────────────────────────────────────────────
+static int      currentVolume   = 15;   // 0-21; start at ~70%
+static bool     volUpLast       = false, volDownLast     = false;
+static uint32_t volUpHoldMs     = 0,    volDownHoldMs    = 0;
+static uint32_t volUpRepeatMs   = 0,    volDownRepeatMs  = 0;
+static bool     showVolOverlay  = false;
+static uint32_t volOverlayMs    = 0;
+static const uint32_t VOL_HOLD_MS   = 500;  // delay before repeating
+static const uint32_t VOL_REPEAT_MS = 150;  // repeat interval while held
+static const uint32_t VOL_OVERLAY_MS = 2000; // how long overlay stays up
 
 // Sprite — full width so large Font7 never clips
 static const int SPR_W = 480;
@@ -326,6 +344,82 @@ static void enterScreensaver() {
     lastDrawnDay = t.tm_yday;
 }
 
+// ── Volume overlay ─────────────────────────────────────────────────────────
+static void drawVolumeOverlay() {
+    const int bx = 20, by = 293, bw = 440, bh = 20;
+    lcd.fillRect(0, 285, 480, 35, TFT_BLACK);
+
+    // Bar outline
+    lcd.drawRect(bx, by, bw, bh, lcd.color888(0, 84, 105));
+    // Fill proportional to volume
+    int fill = (bw - 2) * currentVolume / 21;
+    if (fill > 0)
+        lcd.fillRect(bx + 1, by + 1, fill, bh - 2, lcd.color888(0, 132, 165));
+    // Bright leading edge
+    if (fill > 2)
+        lcd.drawFastVLine(bx + fill, by + 1, bh - 2, lcd.color888(120, 235, 255));
+
+    // Label
+    char buf[12];
+    snprintf(buf, sizeof(buf), "VOL  %d%%", currentVolume * 100 / 21);
+    lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
+    lcd.setTextSize(1);
+    lcd.setTextDatum(lgfx::MC_DATUM);
+    lcd.setTextColor(lcd.color888(120, 235, 255));
+    lcd.drawString(buf, 240, by + bh / 2);
+}
+
+static void clearVolumeOverlay() {
+    lcd.fillRect(0, 285, 480, 35, TFT_BLACK);
+    lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
+    lcd.setTextSize(1);
+    lcd.setTextDatum(lgfx::MC_DATUM);
+    if (appState == APP_SCREENSAVER) {
+        lcd.setTextColor(lcd.color888(0, 55, 68));
+        lcd.drawString(stations[currentStation].name, 240, 292);
+    } else if (currentScreen == SCREEN_NOWPLAYING) {
+        lcd.setTextColor(lcd.color888(0, 40, 50));
+        lcd.drawString("TOUCH FOR STATIONS", 240, 313);
+    }
+}
+
+static void changeVolume(int delta) {
+    currentVolume = constrain(currentVolume + delta, 0, 21);
+    audio.setVolume(currentVolume);
+    Serial.printf("Vol: %d\n", currentVolume);
+    showVolOverlay = true;
+    volOverlayMs   = millis();
+    drawVolumeOverlay();
+}
+
+static void handleVolume() {
+    uint32_t now  = millis();
+    bool upHigh   = digitalRead(VOL_UP_PIN);
+    bool downHigh = digitalRead(VOL_DOWN_PIN);
+
+    // Vol Up
+    if (upHigh && !volUpLast) {
+        changeVolume(1);
+        volUpHoldMs = volUpRepeatMs = now;
+    } else if (upHigh && (now - volUpHoldMs > VOL_HOLD_MS) &&
+               (now - volUpRepeatMs > VOL_REPEAT_MS)) {
+        changeVolume(1);
+        volUpRepeatMs = now;
+    }
+    volUpLast = upHigh;
+
+    // Vol Down
+    if (downHigh && !volDownLast) {
+        changeVolume(-1);
+        volDownHoldMs = volDownRepeatMs = now;
+    } else if (downHigh && (now - volDownHoldMs > VOL_HOLD_MS) &&
+               (now - volDownRepeatMs > VOL_REPEAT_MS)) {
+        changeVolume(-1);
+        volDownRepeatMs = now;
+    }
+    volDownLast = downHigh;
+}
+
 // ── Touch / swipe handling ─────────────────────────────────────────────────
 static bool     touching     = false;
 static int      touchStartX  = 0, touchStartY  = 0;
@@ -373,7 +467,10 @@ static void handleTouch() {
                     for (int i = 0; i < STATION_COUNT; i++)
                         if (strcmp(stations[i].genre, genres[newGenre]) == 0)
                             { currentStation = i; break; }
+                    strncpy(songTitle,  "---", sizeof(songTitle));
+                    strncpy(songArtist, "---", sizeof(songArtist));
                     drawNowPlaying();
+                    audio.connecttohost(stations[currentStation].url);
                 }
             }
         } else {
@@ -392,7 +489,10 @@ static void handleTouch() {
                         if (strcmp(stations[i].genre, genres[currentGenre]) != 0) continue;
                         if (cnt == row) {
                             currentStation = i; currentScreen = SCREEN_NOWPLAYING;
+                            strncpy(songTitle,  "---", sizeof(songTitle));
+                            strncpy(songArtist, "---", sizeof(songArtist));
                             drawNowPlaying();
+                            audio.connecttohost(stations[i].url);
                             Serial.printf("Station: %s\n  %s\n",
                                           stations[i].name, stations[i].url);
                             break;
@@ -405,6 +505,35 @@ static void handleTouch() {
     }
 }
 
+// ── ICY metadata callbacks (called by audio.loop()) ───────────────────────
+void audio_info(const char* info) {
+    Serial.printf("[audio] %s\n", info);
+}
+
+void audio_showstation(const char* info) {
+    Serial.printf("[station] %s\n", info);
+}
+
+void audio_showstreamtitle(const char* info) {
+    Serial.printf("[title] %s\n", info);
+    char buf[128];
+    strncpy(buf, info, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    char* sep = strstr(buf, " - ");
+    if (sep) {
+        *sep = '\0';
+        strncpy(songArtist, buf,     sizeof(songArtist) - 1);
+        strncpy(songTitle,  sep + 3, sizeof(songTitle)  - 1);
+    } else {
+        strncpy(songTitle,  buf, sizeof(songTitle)  - 1);
+        strncpy(songArtist, "",  sizeof(songArtist) - 1);
+    }
+    songTitle[sizeof(songTitle)   - 1] = '\0';
+    songArtist[sizeof(songArtist) - 1] = '\0';
+    if (currentScreen == SCREEN_NOWPLAYING && appState == APP_RUNNING)
+        drawNowPlaying();
+}
+
 // ── Setup / loop ───────────────────────────────────────────────────────────
 void setup() {
     Serial.begin(115200);
@@ -414,6 +543,8 @@ void setup() {
     lcd.setRotation(1);
     lcd.setBrightness(255);
 
+    pinMode(VOL_UP_PIN,   INPUT);
+    pinMode(VOL_DOWN_PIN, INPUT);
     timeSprite.createSprite(SPR_W, SPR_H);
 
     drawNowPlaying();
@@ -422,11 +553,24 @@ void setup() {
     setupWiFi();
     if (WiFi.status() == WL_CONNECTED) fetchWeather();
 
+    audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
+    audio.setVolume(currentVolume);
+    if (WiFi.status() == WL_CONNECTED)
+        audio.connecttohost(stations[currentStation].url);
+
     setRgbLed(0, 200, 255);
 }
 
 void loop() {
+    audio.loop();
     handleTouch();
+    handleVolume();
+
+    // Clear volume overlay after timeout
+    if (showVolOverlay && millis() - volOverlayMs > VOL_OVERLAY_MS) {
+        showVolOverlay = false;
+        clearVolumeOverlay();
+    }
 
     if (appState == APP_RUNNING &&
         millis() - lastActivityMs > SCREENSAVER_TIMEOUT_MS) {
