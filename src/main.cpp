@@ -11,8 +11,7 @@
 
 #define RGB_LED_PIN  48
 #define RGB_LED_MAX  25
-#define VOL_UP_PIN    5
-#define VOL_DOWN_PIN  4
+#define VOL_BTN_PIN   4
 #define I2S_BCLK      6
 #define I2S_LRC       7
 #define I2S_DOUT     14
@@ -76,14 +75,22 @@ static int         lastDrawnDay  = -1;
 
 // ── Volume state ───────────────────────────────────────────────────────────
 static int      currentVolume   = 15;   // 0-21; start at ~70%
-static bool     volUpLast       = false, volDownLast     = false;
-static uint32_t volUpHoldMs     = 0,    volDownHoldMs    = 0;
-static uint32_t volUpRepeatMs   = 0,    volDownRepeatMs  = 0;
+static bool     isMuted         = false;
+static int      volDirection    = 1;    // +1 = going up, -1 = going down
+
+static bool     btnLast         = false;
+static uint32_t btnPressMs      = 0;
+static bool     btnLongActive   = false;
+static uint32_t volRepeatMs     = 0;
+static bool     waitingDblTap   = false;
+static uint32_t firstTapMs      = 0;
+
 static bool     showVolOverlay  = false;
 static uint32_t volOverlayMs    = 0;
-static const uint32_t VOL_HOLD_MS   = 500;  // delay before repeating
-static const uint32_t VOL_REPEAT_MS = 150;  // repeat interval while held
-static const uint32_t VOL_OVERLAY_MS = 2000; // how long overlay stays up
+static const uint32_t VOL_LONG_MS    = 500;   // hold before cycling starts
+static const uint32_t VOL_REPEAT_MS  = 150;   // step interval while cycling
+static const uint32_t VOL_DBTAP_MS   = 350;   // double-tap window
+static const uint32_t VOL_OVERLAY_MS = 2000;
 
 // Sprite — full width so large Font7 never clips
 static const int SPR_W = 480;
@@ -293,10 +300,7 @@ static const char* monthNames[] = {
 static void drawScreensaverStatic(const struct tm& t) {
     lcd.fillScreen(TFT_BLACK);
 
-    lcd.setFont(&lgfx::fonts::FreeSansBold12pt7b);
-    lcd.setTextSize(1); lcd.setTextDatum(lgfx::MC_DATUM);
-    lcd.setTextColor(lcd.color888(0, 100, 125));
-    lcd.drawString(dayNames[t.tm_wday], 240, 28);
+    drawGlow(240, 28, dayNames[t.tm_wday], &lgfx::fonts::FreeSansBold12pt7b);
 
     glowLine(50);
     // Time area left blank — sprite will cover SPR_X..SPR_X+SPR_W, SPR_Y..SPR_Y+SPR_H
@@ -304,10 +308,7 @@ static void drawScreensaverStatic(const struct tm& t) {
     char dateStr[24];
     snprintf(dateStr, sizeof(dateStr), "%s  %d,  %d",
              monthNames[t.tm_mon], t.tm_mday, t.tm_year + 1900);
-    lcd.setFont(&lgfx::fonts::FreeSans12pt7b);
-    lcd.setTextSize(1); lcd.setTextDatum(lgfx::MC_DATUM);
-    lcd.setTextColor(lcd.color888(0, 132, 165));
-    lcd.drawString(dateStr, 240, 210);
+    drawGlow(240, 210, dateStr, &lgfx::fonts::FreeSans12pt7b);
 
     glowLine(232);
 
@@ -316,10 +317,7 @@ static void drawScreensaverStatic(const struct tm& t) {
         snprintf(weatherStr, sizeof(weatherStr), "%d F   %s", weather.temp, weather.description);
     else
         strcpy(weatherStr, "WEATHER UNAVAILABLE");
-    lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
-    lcd.setTextSize(1); lcd.setTextDatum(lgfx::MC_DATUM);
-    lcd.setTextColor(lcd.color888(0, 100, 125));
-    lcd.drawString(weatherStr, 240, 258);
+    drawGlow(240, 258, weatherStr, &lgfx::fonts::FreeSans9pt7b);
 
     lcd.setTextColor(lcd.color888(0, 55, 68));
     lcd.drawString(stations[currentStation].name, 240, 292);
@@ -349,6 +347,16 @@ static void drawVolumeOverlay() {
     const int bx = 20, by = 293, bw = 440, bh = 20;
     lcd.fillRect(0, 285, 480, 35, TFT_BLACK);
 
+    lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
+    lcd.setTextSize(1);
+    lcd.setTextDatum(lgfx::MC_DATUM);
+    lcd.setTextColor(lcd.color888(120, 235, 255));
+
+    if (isMuted) {
+        lcd.drawString("MUTED", 240, by + bh / 2);
+        return;
+    }
+
     // Bar outline
     lcd.drawRect(bx, by, bw, bh, lcd.color888(0, 84, 105));
     // Fill proportional to volume
@@ -359,13 +367,8 @@ static void drawVolumeOverlay() {
     if (fill > 2)
         lcd.drawFastVLine(bx + fill, by + 1, bh - 2, lcd.color888(120, 235, 255));
 
-    // Label
     char buf[12];
     snprintf(buf, sizeof(buf), "VOL  %d%%", currentVolume * 100 / 21);
-    lcd.setFont(&lgfx::fonts::FreeSans9pt7b);
-    lcd.setTextSize(1);
-    lcd.setTextDatum(lgfx::MC_DATUM);
-    lcd.setTextColor(lcd.color888(120, 235, 255));
     lcd.drawString(buf, 240, by + bh / 2);
 }
 
@@ -392,32 +395,66 @@ static void changeVolume(int delta) {
     drawVolumeOverlay();
 }
 
+static void toggleMute() {
+    if (isMuted) {
+        isMuted = false;
+        audio.setVolume(currentVolume);
+    } else {
+        isMuted = true;
+        audio.setVolume(0);
+    }
+    showVolOverlay = true;
+    volOverlayMs   = millis();
+    drawVolumeOverlay();
+}
+
 static void handleVolume() {
-    uint32_t now  = millis();
-    bool upHigh   = digitalRead(VOL_UP_PIN);
-    bool downHigh = digitalRead(VOL_DOWN_PIN);
+    uint32_t now = millis();
+    bool high    = digitalRead(VOL_BTN_PIN);
 
-    // Vol Up
-    if (upHigh && !volUpLast) {
-        changeVolume(1);
-        volUpHoldMs = volUpRepeatMs = now;
-    } else if (upHigh && (now - volUpHoldMs > VOL_HOLD_MS) &&
-               (now - volUpRepeatMs > VOL_REPEAT_MS)) {
-        changeVolume(1);
-        volUpRepeatMs = now;
+    // Rising edge
+    if (high && !btnLast) {
+        btnPressMs    = now;
+        btnLongActive = false;
+        volDirection  = -volDirection;  // reverse each new press
     }
-    volUpLast = upHigh;
 
-    // Vol Down
-    if (downHigh && !volDownLast) {
-        changeVolume(-1);
-        volDownHoldMs = volDownRepeatMs = now;
-    } else if (downHigh && (now - volDownHoldMs > VOL_HOLD_MS) &&
-               (now - volDownRepeatMs > VOL_REPEAT_MS)) {
-        changeVolume(-1);
-        volDownRepeatMs = now;
+    // Sustained hold — start cycling after threshold
+    if (high && btnLast && !btnLongActive) {
+        if (now - btnPressMs > VOL_LONG_MS) {
+            btnLongActive = true;
+            volRepeatMs   = now;
+            if (isMuted) { isMuted = false; audio.setVolume(currentVolume); }
+        }
     }
-    volDownLast = downHigh;
+
+    // Cycling — bounce direction at limits
+    if (high && btnLongActive && (now - volRepeatMs > VOL_REPEAT_MS)) {
+        if (currentVolume >= 21 && volDirection > 0) volDirection = -1;
+        if (currentVolume <= 0  && volDirection < 0) volDirection = +1;
+        changeVolume(volDirection);
+        volRepeatMs = now;
+    }
+
+    // Falling edge
+    if (!high && btnLast) {
+        if (!btnLongActive) {
+            if (waitingDblTap && (now - firstTapMs < VOL_DBTAP_MS)) {
+                waitingDblTap = false;
+                toggleMute();
+            } else {
+                waitingDblTap = true;
+                firstTapMs    = now;
+            }
+        }
+        btnLongActive = false;
+    }
+
+    // Double-tap window expired without second tap
+    if (waitingDblTap && (now - firstTapMs > VOL_DBTAP_MS))
+        waitingDblTap = false;
+
+    btnLast = high;
 }
 
 // ── Touch / swipe handling ─────────────────────────────────────────────────
@@ -543,8 +580,7 @@ void setup() {
     lcd.setRotation(1);
     lcd.setBrightness(255);
 
-    pinMode(VOL_UP_PIN,   INPUT);
-    pinMode(VOL_DOWN_PIN, INPUT);
+    pinMode(VOL_BTN_PIN, INPUT);
     timeSprite.createSprite(SPR_W, SPR_H);
 
     drawNowPlaying();
@@ -567,7 +603,7 @@ void loop() {
     handleVolume();
 
     // Clear volume overlay after timeout
-    if (showVolOverlay && millis() - volOverlayMs > VOL_OVERLAY_MS) {
+    if (showVolOverlay && !isMuted && millis() - volOverlayMs > VOL_OVERLAY_MS) {
         showVolOverlay = false;
         clearVolumeOverlay();
     }
